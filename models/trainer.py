@@ -141,11 +141,89 @@ class ModelTrainer:
         
         return val_loss, val_acc
     
+    def validate_with_tta(self, val_loader, num_augmentations=5):
+        from torchvision import transforms
+        from PIL import Image
+        
+        self.model.eval()
+        running_loss = 0.0
+        correct = 0
+        total = 0
+        
+        tta_transforms = [
+            transforms.Compose([
+                transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
+                transforms.CenterCrop(config.IMAGE_SIZE),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+            ]),
+            transforms.Compose([
+                transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
+                transforms.RandomCrop(config.IMAGE_SIZE),
+                transforms.RandomHorizontalFlip(p=1.0),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+            ]),
+            transforms.Compose([
+                transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
+                transforms.RandomCrop(config.IMAGE_SIZE),
+                transforms.ToTensor(),
+                transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+            ]),
+            transforms.Compose([
+                transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
+                transforms.FiveCrop(config.IMAGE_SIZE),
+                transforms.Lambda(lambda crops: torch.stack([transforms.ToTensor()(crop) for crop in crops])),
+                transforms.Lambda(lambda crops: torch.stack([transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])(crop) for crop in crops]))
+            ])
+        ]
+        
+        with torch.no_grad():
+            for images, labels in val_loader:
+                images, labels = images.to(self.device), labels.to(self.device)
+                
+                batch_size = images.size(0)
+                all_outputs = []
+                
+                for transform in tta_transforms:
+                    augmented_images = []
+                    for i in range(batch_size):
+                        pil_image = transforms.ToPILImage()(images[i].cpu())
+                        aug_img = transform(pil_image)
+                        augmented_images.append(aug_img)
+                    
+                    augmented_images = torch.stack(augmented_images).to(self.device)
+                    
+                    if augmented_images.dim() == 5:
+                        n_crops = augmented_images.size(1)
+                        augmented_images = augmented_images.view(-1, 3, config.IMAGE_SIZE, config.IMAGE_SIZE)
+                        outputs = self.model(augmented_images)
+                        outputs = outputs.view(batch_size, n_crops, -1)
+                        outputs = outputs.mean(dim=1)
+                    else:
+                        outputs = self.model(augmented_images)
+                    
+                    all_outputs.append(outputs)
+                
+                avg_output = torch.mean(torch.stack(all_outputs), dim=0)
+                loss = self.criterion(avg_output, labels)
+                
+                running_loss += loss.item() * images.size(0)
+                _, predicted = avg_output.max(1)
+                total += labels.size(0)
+                correct += predicted.eq(labels).sum().item()
+        
+        val_loss = running_loss / total
+        val_acc = correct / total
+        
+        return val_loss, val_acc
+    
     def train(self, train_loader, val_loader, 
               num_epochs=config.NUM_EPOCHS,
               early_stopping_patience=config.EARLY_STOPPING_PATIENCE,
               checkpoint_dir=config.CHECKPOINTS_DIR,
-              unfreeze_after_epochs=10):
+              unfreeze_after_epochs=10,
+              use_tta_val=False):
         os.makedirs(checkpoint_dir, exist_ok=True)
         
         early_stopping = EarlyStopping(patience=early_stopping_patience, mode='min')
@@ -155,6 +233,7 @@ class ModelTrainer:
         print(f"Total epochs: {num_epochs}")
         print(f"Early stopping patience: {early_stopping_patience}")
         print(f"Unfreeze backbone after epoch {unfreeze_after_epochs}")
+        print(f"Use TTA for validation: {use_tta_val}")
         print("=" * 60)
         
         start_time = time.time()
@@ -177,7 +256,11 @@ class ModelTrainer:
                 )
             
             train_loss, train_acc = self.train_epoch(train_loader)
-            val_loss, val_acc = self.validate(val_loader)
+            
+            if use_tta_val:
+                val_loss, val_acc = self.validate_with_tta(val_loader)
+            else:
+                val_loss, val_acc = self.validate(val_loader)
             
             self.train_losses.append(train_loss)
             self.train_accuracies.append(train_acc)
@@ -245,10 +328,13 @@ class ModelTrainer:
             'total_epochs': len(self.train_losses)
         }
     
-    def test(self, test_loader):
-        print("\nTesting model on test set...")
-        
-        test_loss, test_acc = self.validate(test_loader)
+    def test(self, test_loader, use_tta=False):
+        if use_tta:
+            print("\nTesting model with TTA on test set...")
+            test_loss, test_acc = self.validate_with_tta(test_loader)
+        else:
+            print("\nTesting model on test set...")
+            test_loss, test_acc = self.validate(test_loader)
         
         print(f"Test Loss: {test_loss:.4f}")
         print(f"Test Accuracy: {test_acc:.2%}")

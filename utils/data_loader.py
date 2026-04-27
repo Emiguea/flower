@@ -51,18 +51,45 @@ class FlowerDataset(Dataset):
         return image, label
 
 
-def get_data_transforms(is_train=True):
+def get_data_transforms(is_train=True, augmentation_config=config.DATA_AUGMENTATION):
     if is_train:
-        return transforms.Compose([
+        transform_list = [
             transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
             transforms.RandomCrop(config.IMAGE_SIZE),
             transforms.RandomHorizontalFlip(p=0.5),
             transforms.RandomRotation(degrees=15),
-            transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1),
-            transforms.RandomAffine(degrees=0, translate=(0.1, 0.1), scale=(0.9, 1.1)),
+        ]
+        
+        if augmentation_config.get("perspective_transform", True):
+            transform_list.append(
+                transforms.RandomPerspective(distortion_scale=0.3, p=0.5)
+            )
+        
+        if augmentation_config.get("color_jitter", True):
+            transform_list.append(
+                transforms.ColorJitter(brightness=0.2, contrast=0.2, saturation=0.2, hue=0.1)
+            )
+        
+        transform_list.append(transforms.RandomAffine(degrees=0, translate=(0.1, 0.1), scale=(0.9, 1.1)))
+        
+        if augmentation_config.get("gaussian_blur", True):
+            transform_list.append(
+                transforms.RandomApply([
+                    transforms.GaussianBlur(kernel_size=(3, 5), sigma=(0.1, 2.0))
+                ], p=0.3)
+            )
+        
+        transform_list.extend([
             transforms.ToTensor(),
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
         ])
+        
+        if augmentation_config.get("random_erasing", True):
+            transform_list.append(
+                transforms.RandomErasing(p=0.3, scale=(0.02, 0.15), ratio=(0.3, 3.3), value=0)
+            )
+        
+        return transforms.Compose(transform_list)
     else:
         return transforms.Compose([
             transforms.Resize((config.IMAGE_SIZE, config.IMAGE_SIZE)),
@@ -77,6 +104,36 @@ def get_single_image_transform():
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
     ])
+
+
+def get_tta_transforms():
+    return [
+        transforms.Compose([
+            transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
+            transforms.CenterCrop(config.IMAGE_SIZE),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        ]),
+        transforms.Compose([
+            transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
+            transforms.RandomCrop(config.IMAGE_SIZE),
+            transforms.RandomHorizontalFlip(p=1.0),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        ]),
+        transforms.Compose([
+            transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
+            transforms.RandomCrop(config.IMAGE_SIZE),
+            transforms.ToTensor(),
+            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+        ]),
+        transforms.Compose([
+            transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
+            transforms.FiveCrop(config.IMAGE_SIZE),
+            transforms.Lambda(lambda crops: torch.stack([transforms.ToTensor()(crop) for crop in crops])),
+            transforms.Lambda(lambda crops: torch.stack([transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])(crop) for crop in crops]))
+        ])
+    ]
 
 
 def create_data_loaders(dataset_dir, batch_size=config.BATCH_SIZE, 

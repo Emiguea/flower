@@ -18,6 +18,18 @@ LEARNING_RATE_DECAY_PATIENCE = 5
 EARLY_STOPPING_PATIENCE = 10
 RANDOM_SEED = 42
 
+MODEL_NAME = "mobilenetv3_large"
+
+USE_TTA = True
+TTA_AUGMENTATIONS = 5
+
+DATA_AUGMENTATION = {
+    "random_erasing": True,
+    "gaussian_blur": True,
+    "perspective_transform": True,
+    "color_jitter": True
+}
+
 NUM_CLASSES = 102
 CLASS_NAMES = [
     "pink primrose", "hard-leaved pocket orchid", "canterbury bells", "sweet pea", "english marigold",
