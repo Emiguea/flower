@@ -1,16 +1,22 @@
 import os
 import time
+from typing import Optional, Dict, List, Any
 import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.tensorboard import SummaryWriter
-from config import config
+
 from models.flower_classifier import save_model
 
 
 class EarlyStopping:
-    def __init__(self, patience=config.EARLY_STOPPING_PATIENCE, min_delta=0.001, mode='min'):
+    def __init__(
+        self, 
+        patience: int = 10, 
+        min_delta: float = 0.001, 
+        mode: str = 'min'
+    ):
         self.patience = patience
         self.min_delta = min_delta
         self.mode = mode
@@ -23,7 +29,7 @@ class EarlyStopping:
         else:
             self.is_better = lambda score, best: score > best + min_delta
     
-    def __call__(self, score):
+    def __call__(self, score: float) -> bool:
         if self.best_score is None:
             self.best_score = score
             return False
@@ -40,35 +46,83 @@ class EarlyStopping:
             return False
 
 
+class TrainingConfig:
+    def __init__(
+        self,
+        learning_rate: float = 0.001,
+        weight_decay: float = 1e-4,
+        lr_decay_factor: float = 0.1,
+        lr_decay_patience: int = 5,
+        num_epochs: int = 50,
+        early_stopping_patience: int = 10,
+        unfreeze_after_epochs: int = 10,
+        log_dir: Optional[str] = None,
+        checkpoint_dir: str = "./checkpoints",
+        use_tta_val: bool = False,
+        image_size: int = 224
+    ):
+        self.learning_rate = learning_rate
+        self.weight_decay = weight_decay
+        self.lr_decay_factor = lr_decay_factor
+        self.lr_decay_patience = lr_decay_patience
+        self.num_epochs = num_epochs
+        self.early_stopping_patience = early_stopping_patience
+        self.unfreeze_after_epochs = unfreeze_after_epochs
+        self.log_dir = log_dir
+        self.checkpoint_dir = checkpoint_dir
+        self.use_tta_val = use_tta_val
+        self.image_size = image_size
+
+
 class ModelTrainer:
-    def __init__(self, model, device=None):
+    def __init__(
+        self, 
+        model: nn.Module, 
+        device: Optional[torch.device] = None,
+        config: Optional[TrainingConfig] = None
+    ):
         if device is None:
             self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
         else:
             self.device = device
         
         self.model = model.to(self.device)
+        self.config = config or TrainingConfig()
         self.criterion = nn.CrossEntropyLoss()
         self.optimizer = None
         self.scheduler = None
         self.writer = None
         
-        self.train_losses = []
-        self.train_accuracies = []
-        self.val_losses = []
-        self.val_accuracies = []
-        self.learning_rates = []
+        self.train_losses: List[float] = []
+        self.train_accuracies: List[float] = []
+        self.val_losses: List[float] = []
+        self.val_accuracies: List[float] = []
+        self.learning_rates: List[float] = []
         
         self.best_val_loss = float('inf')
         self.best_val_accuracy = 0.0
         
         print(f"Using device: {self.device}")
     
-    def setup_training(self, learning_rate=config.LEARNING_RATE, 
-                       weight_decay=1e-4,
-                       lr_decay_factor=config.LEARNING_RATE_DECAY_FACTOR,
-                       lr_decay_patience=config.LEARNING_RATE_DECAY_PATIENCE,
-                       log_dir=None):
+    def setup_training(
+        self, 
+        learning_rate: Optional[float] = None,
+        weight_decay: Optional[float] = None,
+        lr_decay_factor: Optional[float] = None,
+        lr_decay_patience: Optional[float] = None,
+        log_dir: Optional[str] = None
+    ):
+        if learning_rate is None:
+            learning_rate = self.config.learning_rate
+        if weight_decay is None:
+            weight_decay = self.config.weight_decay
+        if lr_decay_factor is None:
+            lr_decay_factor = self.config.lr_decay_factor
+        if lr_decay_patience is None:
+            lr_decay_patience = self.config.lr_decay_patience
+        if log_dir is None:
+            log_dir = self.config.log_dir
+        
         trainable_params = [p for p in self.model.parameters() if p.requires_grad]
         self.optimizer = optim.AdamW(trainable_params, lr=learning_rate, weight_decay=weight_decay)
         
@@ -82,11 +136,13 @@ class ModelTrainer:
         )
         
         if log_dir is None:
-            log_dir = os.path.join(config.LOGS_DIR, f'train_{time.strftime("%Y%m%d_%H%M%S")}')
+            log_dir = os.path.join("./logs", f'train_{time.strftime("%Y%m%d_%H%M%S")}')
+        
+        os.makedirs(log_dir, exist_ok=True)
         self.writer = SummaryWriter(log_dir=log_dir)
         print(f"TensorBoard log directory: {log_dir}")
     
-    def train_epoch(self, train_loader):
+    def train_epoch(self, train_loader) -> tuple[float, float]:
         self.model.train()
         running_loss = 0.0
         correct = 0
@@ -118,7 +174,7 @@ class ModelTrainer:
         
         return epoch_loss, epoch_acc
     
-    def validate(self, val_loader):
+    def validate(self, val_loader) -> tuple[float, float]:
         self.model.eval()
         running_loss = 0.0
         correct = 0
@@ -141,9 +197,17 @@ class ModelTrainer:
         
         return val_loss, val_acc
     
-    def validate_with_tta(self, val_loader, num_augmentations=5):
+    def validate_with_tta(
+        self, 
+        val_loader, 
+        num_augmentations: int = 5,
+        image_size: Optional[int] = None
+    ) -> tuple[float, float]:
         from torchvision import transforms
         from PIL import Image
+        
+        if image_size is None:
+            image_size = self.config.image_size
         
         self.model.eval()
         running_loss = 0.0
@@ -152,29 +216,32 @@ class ModelTrainer:
         
         tta_transforms = [
             transforms.Compose([
-                transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
-                transforms.CenterCrop(config.IMAGE_SIZE),
+                transforms.Resize((image_size + 32, image_size + 32)),
+                transforms.CenterCrop(image_size),
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
             ]),
             transforms.Compose([
-                transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
-                transforms.RandomCrop(config.IMAGE_SIZE),
+                transforms.Resize((image_size + 32, image_size + 32)),
+                transforms.RandomCrop(image_size),
                 transforms.RandomHorizontalFlip(p=1.0),
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
             ]),
             transforms.Compose([
-                transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
-                transforms.RandomCrop(config.IMAGE_SIZE),
+                transforms.Resize((image_size + 32, image_size + 32)),
+                transforms.RandomCrop(image_size),
                 transforms.ToTensor(),
                 transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
             ]),
             transforms.Compose([
-                transforms.Resize((config.IMAGE_SIZE + 32, config.IMAGE_SIZE + 32)),
-                transforms.FiveCrop(config.IMAGE_SIZE),
+                transforms.Resize((image_size + 32, image_size + 32)),
+                transforms.FiveCrop(image_size),
                 transforms.Lambda(lambda crops: torch.stack([transforms.ToTensor()(crop) for crop in crops])),
-                transforms.Lambda(lambda crops: torch.stack([transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])(crop) for crop in crops]))
+                transforms.Lambda(lambda crops: torch.stack([
+                    transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])(crop) 
+                    for crop in crops
+                ]))
             ])
         ]
         
@@ -196,7 +263,7 @@ class ModelTrainer:
                     
                     if augmented_images.dim() == 5:
                         n_crops = augmented_images.size(1)
-                        augmented_images = augmented_images.view(-1, 3, config.IMAGE_SIZE, config.IMAGE_SIZE)
+                        augmented_images = augmented_images.view(-1, 3, image_size, image_size)
                         outputs = self.model(augmented_images)
                         outputs = outputs.view(batch_size, n_crops, -1)
                         outputs = outputs.mean(dim=1)
@@ -218,12 +285,27 @@ class ModelTrainer:
         
         return val_loss, val_acc
     
-    def train(self, train_loader, val_loader, 
-              num_epochs=config.NUM_EPOCHS,
-              early_stopping_patience=config.EARLY_STOPPING_PATIENCE,
-              checkpoint_dir=config.CHECKPOINTS_DIR,
-              unfreeze_after_epochs=10,
-              use_tta_val=False):
+    def train(
+        self, 
+        train_loader, 
+        val_loader, 
+        num_epochs: Optional[int] = None,
+        early_stopping_patience: Optional[int] = None,
+        checkpoint_dir: Optional[str] = None,
+        unfreeze_after_epochs: Optional[int] = None,
+        use_tta_val: Optional[bool] = None
+    ) -> Dict[str, Any]:
+        if num_epochs is None:
+            num_epochs = self.config.num_epochs
+        if early_stopping_patience is None:
+            early_stopping_patience = self.config.early_stopping_patience
+        if checkpoint_dir is None:
+            checkpoint_dir = self.config.checkpoint_dir
+        if unfreeze_after_epochs is None:
+            unfreeze_after_epochs = self.config.unfreeze_after_epochs
+        if use_tta_val is None:
+            use_tta_val = self.config.use_tta_val
+        
         os.makedirs(checkpoint_dir, exist_ok=True)
         
         early_stopping = EarlyStopping(patience=early_stopping_patience, mode='min')
@@ -247,12 +329,12 @@ class ModelTrainer:
             print(f"\nEpoch [{epoch + 1}/{num_epochs}]")
             print(f"Learning Rate: {current_lr:.2e}")
             
-            if epoch == unfreeze_after_epochs:
+            if epoch == unfreeze_after_epochs and hasattr(self.model, 'unfreeze_backbone'):
                 print("Unfreezing backbone for fine-tuning...")
                 self.model.unfreeze_backbone()
                 self.setup_training(
                     learning_rate=current_lr * 0.1,
-                    weight_decay=1e-4
+                    weight_decay=self.config.weight_decay
                 )
             
             train_loss, train_acc = self.train_epoch(train_loader)
@@ -328,7 +410,7 @@ class ModelTrainer:
             'total_epochs': len(self.train_losses)
         }
     
-    def test(self, test_loader, use_tta=False):
+    def test(self, test_loader, use_tta: bool = False) -> tuple[float, float]:
         if use_tta:
             print("\nTesting model with TTA on test set...")
             test_loss, test_acc = self.validate_with_tta(test_loader)
@@ -341,7 +423,7 @@ class ModelTrainer:
         
         return test_loss, test_acc
     
-    def get_training_history(self):
+    def get_training_history(self) -> Dict[str, List[float]]:
         return {
             'train_losses': self.train_losses,
             'train_accuracies': self.train_accuracies,

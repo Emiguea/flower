@@ -3,6 +3,7 @@ import sys
 import time
 from datetime import datetime
 from typing import List, Dict, Optional
+from dataclasses import dataclass, field
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QListWidget, QListWidgetItem,
@@ -17,10 +18,22 @@ from PyQt5.QtCore import Qt, QSize, QTimer, QDate, pyqtSignal, QThread
 from PIL import Image
 import torch
 
-from config import config
-from utils.data_loader import preprocess_single_image, preprocess_images_batch
+from utils.data_loader import preprocess_single_image
 from models.flower_classifier import load_model
 from utils.database import RecognitionDatabase
+
+
+@dataclass
+class AppConfig:
+    image_size: int = 224
+    num_classes: int = 102
+    class_names: List[str] = field(default_factory=list)
+    checkpoint_path: str = ""
+    database_path: str = ""
+    
+    def __post_init__(self):
+        if not self.class_names:
+            self.class_names = [f"Class_{i}" for i in range(self.num_classes)]
 
 
 class RecognitionThread(QThread):
@@ -28,11 +41,18 @@ class RecognitionThread(QThread):
     progress_signal = pyqtSignal(int, int)
     error_signal = pyqtSignal(str)
     
-    def __init__(self, model, image_paths, device):
+    def __init__(
+        self, 
+        model, 
+        image_paths: List[str], 
+        device,
+        image_size: int = 224
+    ):
         super().__init__()
         self.model = model
         self.image_paths = image_paths
         self.device = device
+        self.image_size = image_size
     
     def run(self):
         results = []
@@ -42,7 +62,7 @@ class RecognitionThread(QThread):
             try:
                 self.progress_signal.emit(idx + 1, total)
                 
-                image_tensor = preprocess_single_image(img_path)
+                image_tensor = preprocess_single_image(img_path, image_size=self.image_size)
                 if image_tensor is None:
                     results.append({
                         'image_path': img_path,
@@ -577,13 +597,14 @@ class StatsWidget(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, config: AppConfig):
         super().__init__()
         
+        self.app_config = config
         self.model = None
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-        self.database = RecognitionDatabase()
-        self.current_image_paths = []
+        self.database = RecognitionDatabase(config.database_path)
+        self.current_image_paths: List[str] = []
         self.recognition_thread = None
         
         self._init_ui()
@@ -769,7 +790,7 @@ class MainWindow(QMainWindow):
     
     def _load_model(self):
         try:
-            checkpoint_path = os.path.join(config.CHECKPOINTS_DIR, 'best_model.pth')
+            checkpoint_path = self.app_config.checkpoint_path
             
             if not os.path.exists(checkpoint_path):
                 self.status_bar.showMessage("警告: 未找到训练好的模型，请先训练模型")
@@ -780,7 +801,13 @@ class MainWindow(QMainWindow):
             
             self.status_bar.showMessage("正在加载模型...")
             
-            self.model = load_model(checkpoint_path, device=self.device)
+            self.model = load_model(
+                checkpoint_path, 
+                num_classes=self.app_config.num_classes,
+                device=self.device,
+                class_names=self.app_config.class_names,
+                image_size=self.app_config.image_size
+            )
             
             self.status_bar.showMessage(f"设备: {'GPU (CUDA)' if torch.cuda.is_available() else 'CPU'} | 模型已加载")
             
@@ -841,7 +868,7 @@ class MainWindow(QMainWindow):
             self.recognize_btn.setEnabled(False)
             self.recognize_all_btn.setEnabled(False)
             
-            image_tensor = preprocess_single_image(image_path)
+            image_tensor = preprocess_single_image(image_path, image_size=self.app_config.image_size)
             if image_tensor is None:
                 QMessageBox.warning(self, "错误", f"无法加载图片: {image_path}")
                 return
@@ -890,7 +917,10 @@ class MainWindow(QMainWindow):
         self.recognize_all_btn.setEnabled(False)
         
         self.recognition_thread = RecognitionThread(
-            self.model, self.current_image_paths, self.device
+            self.model, 
+            self.current_image_paths, 
+            self.device,
+            image_size=self.app_config.image_size
         )
         self.recognition_thread.progress_signal.connect(self._on_recognition_progress)
         self.recognition_thread.finished_signal.connect(self._on_recognition_finished)

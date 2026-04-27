@@ -4,11 +4,10 @@ import json
 from datetime import datetime
 from typing import List, Dict, Optional, Any
 from contextlib import contextmanager
-from config import config
 
 
 class RecognitionDatabase:
-    def __init__(self, db_path: str = config.DATABASE_PATH):
+    def __init__(self, db_path: str):
         self.db_path = db_path
         self._init_database()
     
